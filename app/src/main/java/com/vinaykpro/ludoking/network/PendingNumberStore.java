@@ -30,6 +30,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class PendingNumberStore {
     private static final String TAG = "PendingNumberStore";
     private static final int MAX_COMPLETED_HISTORY = 500;
+    public static final int MAX_PENDING_PER_CHANNEL = 32;
 
     public static class PendingCommand {
         @NonNull
@@ -104,7 +105,8 @@ public class PendingNumberStore {
     private final ConcurrentHashMap<Integer, ConcurrentLinkedQueue<PendingCommand>> queuesByChannel = new ConcurrentHashMap<>();
     private final CopyOnWriteArrayList<OnPendingChangeListener> listeners = new CopyOnWriteArrayList<>();
     private final AtomicInteger totalPendingCount = new AtomicInteger(0);
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    @Nullable
+    private final Handler mainHandler;
 
     // Tracking active and completed requestIds to guard against duplicate application
     private final Set<String> activeRequestIds = Collections.newSetFromMap(new ConcurrentHashMap<>());
@@ -112,30 +114,76 @@ public class PendingNumberStore {
     private final ConcurrentLinkedQueue<String> completedRequestHistory = new ConcurrentLinkedQueue<>();
 
     public PendingNumberStore() {
+        Handler handler = null;
+        try {
+            Looper mainLooper = Looper.getMainLooper();
+            if (mainLooper != null) {
+                handler = new Handler(mainLooper);
+            }
+        } catch (Throwable ignored) {
+            // Pure JVM unit test environment without Android Looper
+        }
+        this.mainHandler = handler;
         for (int ch = 1; ch <= 4; ch++) {
             queuesByChannel.put(ch, new ConcurrentLinkedQueue<>());
         }
     }
 
     /**
+     * Returns true if the given channel's pending queue has reached {@link #MAX_PENDING_PER_CHANNEL}.
+     */
+    public boolean isChannelFull(int channel) {
+        ConcurrentLinkedQueue<PendingCommand> queue = queuesByChannel.get(channel);
+        return queue != null && queue.size() >= MAX_PENDING_PER_CHANNEL;
+    }
+
+    /**
      * Enqueues a command for the given channel.
-     * Returns true if successfully enqueued, false if duplicate requestId rejected.
+     * Returns true if successfully enqueued, false if rejected due to duplicate requestId,
+     * invalid channel, or full channel queue.
      */
     public boolean enqueue(@NonNull PendingCommand command) {
         String reqId = command.getRequestId();
-        if (activeRequestIds.contains(reqId) || completedRequestIds.contains(reqId)) {
-            Log.w(TAG, "Duplicate command rejected for requestId: " + reqId);
+        int ch = command.getChannel();
+        if (ch < 1 || ch > 4) {
+            safeLogW("Invalid channel rejected: " + ch);
+            return false;
+        }
+        if (completedRequestIds.contains(reqId)) {
+            safeLogW("Duplicate completed command rejected for requestId: " + reqId);
+            return false;
+        }
+        ConcurrentLinkedQueue<PendingCommand> queue = queuesByChannel.computeIfAbsent(ch, k -> new ConcurrentLinkedQueue<>());
+        if (queue.size() >= MAX_PENDING_PER_CHANNEL) {
+            safeLogW("Pending queue full for channel " + ch + " (limit=" + MAX_PENDING_PER_CHANNEL + ")");
+            return false;
+        }
+        if (!activeRequestIds.add(reqId)) {
+            safeLogW("Duplicate active command rejected for requestId: " + reqId);
             return false;
         }
 
-        int ch = command.getChannel();
-        activeRequestIds.add(reqId);
-        ConcurrentLinkedQueue<PendingCommand> queue = queuesByChannel.computeIfAbsent(ch, k -> new ConcurrentLinkedQueue<>());
         queue.offer(command);
         totalPendingCount.incrementAndGet();
-        Log.i(TAG, "Enqueued pending command for channel " + ch + ": val=" + command.getValue() + ", req=" + reqId + " (Total pending: " + totalPendingCount.get() + ")");
+        safeLogI("Enqueued pending command for channel " + ch + ": val=" + command.getValue() + ", req=" + reqId + " (Total pending: " + totalPendingCount.get() + ")");
         notifyListeners();
         return true;
+    }
+
+    private static void safeLogI(String msg) {
+        try {
+            Log.i(TAG, msg);
+        } catch (Throwable ignored) {
+            // Allow pure JVM unit tests without Android Log stubs
+        }
+    }
+
+    private static void safeLogW(String msg) {
+        try {
+            Log.w(TAG, msg);
+        } catch (Throwable ignored) {
+            // Allow pure JVM unit tests without Android Log stubs
+        }
     }
 
     /**
@@ -151,7 +199,7 @@ public class PendingNumberStore {
         if (cmd != null) {
             activeRequestIds.remove(cmd.getRequestId());
             totalPendingCount.decrementAndGet();
-            Log.i(TAG, "Polled command for channel " + channel + ": val=" + cmd.getValue() + ", req=" + cmd.getRequestId() + " (Remaining pending: " + totalPendingCount.get() + ")");
+            safeLogI("Polled command for channel " + channel + ": val=" + cmd.getValue() + ", req=" + cmd.getRequestId() + " (Remaining pending: " + totalPendingCount.get() + ")");
             notifyListeners();
         }
         return cmd;
@@ -224,7 +272,7 @@ public class PendingNumberStore {
         }
         activeRequestIds.clear();
         totalPendingCount.set(0);
-        Log.i(TAG, "All pending commands cleared.");
+        safeLogI("All pending commands cleared.");
         notifyListeners();
     }
 
@@ -278,12 +326,12 @@ public class PendingNumberStore {
         if (listeners.isEmpty()) return;
         final int count = getTotalPendingCount();
         final List<PendingCommand> snapshot = getAllPending();
-        if (Looper.myLooper() == Looper.getMainLooper()) {
+        if (mainHandler == null || Looper.myLooper() == Looper.getMainLooper()) {
             for (OnPendingChangeListener l : listeners) {
                 try {
                     l.onPendingChanged(count, snapshot);
                 } catch (Exception e) {
-                    Log.e(TAG, "Error in OnPendingChangeListener: " + e.getMessage(), e);
+                    safeLogW("Error in OnPendingChangeListener: " + e.getMessage());
                 }
             }
         } else {
@@ -292,7 +340,7 @@ public class PendingNumberStore {
                     try {
                         l.onPendingChanged(count, snapshot);
                     } catch (Exception e) {
-                        Log.e(TAG, "Error in OnPendingChangeListener: " + e.getMessage(), e);
+                        safeLogW("Error in OnPendingChangeListener: " + e.getMessage());
                     }
                 }
             });

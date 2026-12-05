@@ -8,9 +8,10 @@ import org.junit.Before
 import org.junit.Test
 
 /**
- * JVM unit tests verifying the global Strict Maximum of Two Sixes Per Turn rule
- * across ALL roll sources (RANDOM, CONTROLLER, ABILITY, OTHER), turn-change reset semantics,
- * duplicate callback protection, and asynchronous stale-turn Controller rejection.
+ * JVM unit tests verifying the centralized custom consecutive-six dice rule
+ * across ALL roll sources (RANDOM, CONTROLLER, ABILITY, OTHER), per-player counter
+ * isolation, reset-to-0 on rolls 1..5, unbiased random 1..5 generation after two
+ * consecutive sixes, duplicate callback protection, and stale-turn rejection.
  */
 class TurnSixRuleValidatorTest {
 
@@ -19,19 +20,21 @@ class TurnSixRuleValidatorTest {
     @Before
     fun setUp() {
         validator = TurnSixRuleValidator.getInstance()
+        validator.resetRandomSource()
         validator.resetMatch()
     }
 
     @After
     fun tearDown() {
+        validator.resetRandomSource()
         validator.resetMatch()
     }
 
     @Test
-    fun testMaxTwoSixesPerTurnFromRandomRolls() {
+    fun testThirdConsecutiveSixBlockedAcrossRandomRollsAndRandomGeneratorUses1To5() {
         val turnId = validator.onTurnChanged("red", 1)
 
-        // Roll 1: 6 -> accepted (count = 1)
+        // Roll 1: 6 -> accepted (consecutive = 1)
         val r1 = validator.validateAndAcceptRoll(
             validator.beginRollEvent(), turnId, "red", 1, 6, TurnSixRuleValidator.RollSource.RANDOM, null
         )
@@ -39,26 +42,37 @@ class TurnSixRuleValidatorTest {
         assertEquals(6, r1.finalValue)
         assertEquals(1, r1.sixCountAfterRoll)
 
-        // Roll 2: 6 -> accepted (count = 2)
+        // Roll 2: 6 -> accepted (consecutive = 2)
         val r2 = validator.validateAndAcceptRoll(
             validator.beginRollEvent(), turnId, "red", 1, 6, TurnSixRuleValidator.RollSource.RANDOM, null
         )
         assertTrue(r2.accepted)
         assertEquals(6, r2.finalValue)
         assertEquals(2, r2.sixCountAfterRoll)
+        assertTrue(validator.isSixLimitReachedForTurn("red"))
 
-        // Roll 3: 6 -> REJECTED with turn forfeit
-        val r3 = validator.validateAndAcceptRoll(
+        // Roll 3: direct 6 candidate -> strictly blocked (never accepted, no turn forfeit)
+        val r3Blocked = validator.validateAndAcceptRoll(
             validator.beginRollEvent(), turnId, "red", 1, 6, TurnSixRuleValidator.RollSource.RANDOM, null
         )
-        assertFalse("Third six must never be accepted", r3.accepted)
-        assertTrue("Third six must forfeit the current turn", r3.shouldForfeitTurn)
-        assertEquals(TurnSixRuleValidator.RejectionReason.THIRD_SIX_FORFEIT, r3.reason)
-        assertEquals(-1, r3.finalValue)
+        assertFalse("Third consecutive six must never be accepted", r3Blocked.accepted)
+        assertFalse("Custom rule rolls 1..5 instead of forfeiting turn", r3Blocked.shouldForfeitTurn)
+        assertEquals(TurnSixRuleValidator.RejectionReason.THIRD_CONSECUTIVE_SIX_BLOCKED, r3Blocked.reason)
+        assertEquals(-1, r3Blocked.finalValue)
+
+        // Random generator after 6 -> 6 MUST only produce 1..5
+        val nextRoll = validator.generateNextRandomRoll("red")
+        assertTrue("Generated roll after two consecutive sixes must be in 1..5", nextRoll in 1..5)
+        val r3Valid = validator.validateAndAcceptRoll(
+            validator.beginRollEvent(), turnId, "red", 1, nextRoll, TurnSixRuleValidator.RollSource.RANDOM, null
+        )
+        assertTrue(r3Valid.accepted)
+        assertEquals(nextRoll, r3Valid.finalValue)
+        assertEquals("Rolling 1..5 must reset consecutive-six counter to 0", 0, r3Valid.sixCountAfterRoll)
     }
 
     @Test
-    fun testThirdSixRejectedEvenWhenMixedAcrossRandomControllerAndAbility() {
+    fun testThirdConsecutiveSixBlockedAcrossMixedRandomControllerAndAbility() {
         val turnId = validator.onTurnChanged("red", 1)
 
         // 1st six via RANDOM
@@ -74,25 +88,23 @@ class TurnSixRuleValidatorTest {
         assertTrue(r2.accepted)
         assertEquals(2, validator.sixCountInCurrentTurn)
 
-        // 3rd six via CONTROLLER must STILL be rejected and forfeit turn
+        // 3rd consecutive six via CONTROLLER must STILL be blocked
         val r3Controller = validator.validateAndAcceptRoll(
             validator.beginRollEvent(), turnId, "red", 1, 6, TurnSixRuleValidator.RollSource.CONTROLLER, "ctrl_req_3"
         )
         assertFalse(r3Controller.accepted)
-        assertTrue(r3Controller.shouldForfeitTurn)
-        assertEquals(TurnSixRuleValidator.RejectionReason.THIRD_SIX_FORFEIT, r3Controller.reason)
+        assertEquals(TurnSixRuleValidator.RejectionReason.THIRD_CONSECUTIVE_SIX_BLOCKED, r3Controller.reason)
 
-        // And a subsequent 3rd six attempt via ABILITY also forfeits
+        // 3rd consecutive six via ABILITY must also be blocked
         val r3Ability = validator.validateAndAcceptRoll(
             validator.beginRollEvent(), turnId, "red", 1, 6, TurnSixRuleValidator.RollSource.ABILITY, null
         )
         assertFalse(r3Ability.accepted)
-        assertTrue(r3Ability.shouldForfeitTurn)
-        assertEquals(TurnSixRuleValidator.RejectionReason.THIRD_SIX_FORFEIT, r3Ability.reason)
+        assertEquals(TurnSixRuleValidator.RejectionReason.THIRD_CONSECUTIVE_SIX_BLOCKED, r3Ability.reason)
     }
 
     @Test
-    fun testControllerOnlyThreeSixesInSameTurnRejected() {
+    fun testControllerOnlyThreeConsecutiveSixesBlocked() {
         val turnId = validator.onTurnChanged("blue", 4)
 
         val c1 = validator.validateAndAcceptRoll(
@@ -109,52 +121,49 @@ class TurnSixRuleValidatorTest {
             validator.beginRollEvent(), turnId, "blue", 4, 6, TurnSixRuleValidator.RollSource.CONTROLLER, "req_3"
         )
         assertFalse(c3.accepted)
-        assertTrue(c3.shouldForfeitTurn)
-        assertEquals(TurnSixRuleValidator.RejectionReason.THIRD_SIX_FORFEIT, c3.reason)
+        assertEquals(TurnSixRuleValidator.RejectionReason.THIRD_CONSECUTIVE_SIX_BLOCKED, c3.reason)
     }
 
     @Test
-    fun testCounterNotResetOnNonSixExtraTurnsOnlyResetsOnPlayerChange() {
+    fun testNonSixRollResetsConsecutiveCounterSoSixSixOneSixIsValid() {
         val turnRed = validator.onTurnChanged("red", 1)
 
-        // Six -> 1
+        // 6 -> consecutive = 1
         assertTrue(
             validator.validateAndAcceptRoll(
                 validator.beginRollEvent(), turnRed, "red", 1, 6, TurnSixRuleValidator.RollSource.RANDOM, null
             ).accepted
         )
-        // Non-six roll (e.g. 4 that captures a token and grants extra turn without changing player)
-        val nonSix = validator.validateAndAcceptRoll(
-            validator.beginRollEvent(), turnRed, "red", 1, 4, TurnSixRuleValidator.RollSource.RANDOM, null
-        )
-        assertTrue(nonSix.accepted)
-        assertEquals("Non-six roll in same turn must NOT reset six counter", 1, validator.sixCountInCurrentTurn)
+        assertEquals(1, validator.getConsecutiveSixCount("red"))
 
-        // Second six -> 2
+        // 6 -> consecutive = 2
         assertTrue(
             validator.validateAndAcceptRoll(
                 validator.beginRollEvent(), turnRed, "red", 1, 6, TurnSixRuleValidator.RollSource.RANDOM, null
             ).accepted
         )
-        // Another non-six (e.g. 2 reaching home & granting extra turn) -> count still 2
-        assertTrue(
-            validator.validateAndAcceptRoll(
-                validator.beginRollEvent(), turnRed, "red", 1, 2, TurnSixRuleValidator.RollSource.RANDOM, null
-            ).accepted
-        )
-        assertEquals(2, validator.sixCountInCurrentTurn)
+        assertEquals(2, validator.getConsecutiveSixCount("red"))
+        assertTrue(validator.isSixLimitReachedForTurn("red"))
 
-        // Third six in the same turn -> forfeited
-        val thirdSix = validator.validateAndAcceptRoll(
-            validator.beginRollEvent(), turnRed, "red", 1, 6, TurnSixRuleValidator.RollSource.ABILITY, null
+        // 1 (e.g., capture or home completion granting bonus roll) -> resets consecutive counter to 0
+        val rollOne = validator.validateAndAcceptRoll(
+            validator.beginRollEvent(), turnRed, "red", 1, 1, TurnSixRuleValidator.RollSource.RANDOM, null
         )
-        assertFalse(thirdSix.accepted)
-        assertTrue(thirdSix.shouldForfeitTurn)
+        assertTrue(rollOne.accepted)
+        assertEquals(0, rollOne.sixCountAfterRoll)
+        assertEquals(0, validator.getConsecutiveSixCount("red"))
+        assertFalse(validator.isSixLimitReachedForTurn("red"))
 
-        // Now turn rotates to green -> counter resets to 0
+        // Subsequent 6 -> VALID because counter was reset by 1!
+        val rollSixAfterOne = validator.validateAndAcceptRoll(
+            validator.beginRollEvent(), turnRed, "red", 1, 6, TurnSixRuleValidator.RollSource.RANDOM, null
+        )
+        assertTrue("6 -> 6 -> 1 -> 6 must be valid", rollSixAfterOne.accepted)
+        assertEquals(1, rollSixAfterOne.sixCountAfterRoll)
+
+        // Turn rotates to green -> green starts independently at 0
         val turnGreen = validator.onTurnChanged("green", 2)
-        assertEquals(0, validator.sixCountInCurrentTurn)
-
+        assertEquals(0, validator.getConsecutiveSixCount("green"))
         val greenFirstSix = validator.validateAndAcceptRoll(
             validator.beginRollEvent(), turnGreen, "green", 2, 6, TurnSixRuleValidator.RollSource.RANDOM, null
         )
@@ -165,19 +174,16 @@ class TurnSixRuleValidatorTest {
     @Test
     fun testStaleAsyncControllerOrTurnCallbackCannotApplyToDifferentTurn() {
         val turnRed = validator.onTurnChanged("red", 1)
-        // Turn switches to yellow before stale red event completes
         val turnYellow = validator.onTurnChanged("yellow", 3)
 
-        // Stale event bound to turnRed must be rejected without touching yellow's six counter
         val staleByTurnId = validator.validateAndAcceptRoll(
             validator.beginRollEvent(), turnRed, "red", 1, 6, TurnSixRuleValidator.RollSource.CONTROLLER, "stale_req"
         )
         assertFalse(staleByTurnId.accepted)
-        assertFalse("Stale turn callback must not forfeit the new player's turn", staleByTurnId.shouldForfeitTurn)
+        assertFalse(staleByTurnId.shouldForfeitTurn)
         assertEquals(TurnSixRuleValidator.RejectionReason.STALE_TURN, staleByTurnId.reason)
         assertEquals(0, validator.sixCountInCurrentTurn)
 
-        // Even with turnYellow ID, mismatched player/channel is rejected
         val wrongPlayer = validator.validateAndAcceptRoll(
             validator.beginRollEvent(), turnYellow, "red", 1, 6, TurnSixRuleValidator.RollSource.CONTROLLER, "wrong_player_req"
         )
@@ -197,7 +203,6 @@ class TurnSixRuleValidatorTest {
         assertTrue(first.accepted)
         assertEquals(1, validator.sixCountInCurrentTurn)
 
-        // Duplicate roll event callback -> must be rejected and NOT increment counter to 2
         val dupEvent = validator.validateAndAcceptRoll(
             eventId, turnId, "yellow", 3, 6, TurnSixRuleValidator.RollSource.CONTROLLER, "other_req"
         )
@@ -205,7 +210,6 @@ class TurnSixRuleValidatorTest {
         assertEquals(TurnSixRuleValidator.RejectionReason.DUPLICATE_EVENT, dupEvent.reason)
         assertEquals(1, validator.sixCountInCurrentTurn)
 
-        // Duplicate Controller requestId on a new rollEventId -> must also be rejected without double-counting
         val dupRequest = validator.validateAndAcceptRoll(
             validator.beginRollEvent(), turnId, "yellow", 3, 6, TurnSixRuleValidator.RollSource.CONTROLLER, "dup_ctrl_1"
         )
@@ -215,11 +219,10 @@ class TurnSixRuleValidatorTest {
     }
 
     @Test
-    fun testGlobalLimitHelperSynchronizesAbilityWithRandomAndControllerAndForfeitsThirdSix() {
+    fun testGlobalLimitHelperSynchronizesAbilityWithRandomAndController() {
         val turnRed = validator.onTurnChanged("red", 1)
         assertFalse(validator.isSixLimitReachedForTurn("red"))
 
-        // 1st six: RANDOM
         assertTrue(
             validator.validateAndAcceptRoll(
                 validator.beginRollEvent(), turnRed, "red", 1, 6, TurnSixRuleValidator.RollSource.RANDOM, null
@@ -227,7 +230,6 @@ class TurnSixRuleValidatorTest {
         )
         assertFalse(validator.isSixLimitReachedForTurn("red"))
 
-        // 2nd six: CONTROLLER
         assertTrue(
             validator.validateAndAcceptRoll(
                 validator.beginRollEvent(), turnRed, "red", 1, 6, TurnSixRuleValidator.RollSource.CONTROLLER, "ctrl_mix_2"
@@ -235,18 +237,16 @@ class TurnSixRuleValidatorTest {
         )
         assertTrue("Global limit helper must now report limit reached for red", validator.isSixLimitReachedForTurn("red"))
 
-        // Any 3rd six from ABILITY (or any source) forfeits turn cleanly without incrementing beyond 2
-        val forfeit = validator.validateAndAcceptRoll(
+        val blocked = validator.validateAndAcceptRoll(
             validator.beginRollEvent(), turnRed, "red", 1, 6, TurnSixRuleValidator.RollSource.ABILITY, null
         )
-        assertFalse(forfeit.accepted)
-        assertTrue(forfeit.shouldForfeitTurn)
-        assertEquals(TurnSixRuleValidator.RejectionReason.THIRD_SIX_FORFEIT, forfeit.reason)
+        assertFalse(blocked.accepted)
+        assertEquals(TurnSixRuleValidator.RejectionReason.THIRD_CONSECUTIVE_SIX_BLOCKED, blocked.reason)
         assertEquals(2, validator.sixCountInCurrentTurn)
 
-        // Genuine turn rotation resets limit
         validator.onTurnChanged("green", 2)
         assertFalse(validator.isSixLimitReachedForTurn("green"))
         assertEquals(0, validator.sixCountInCurrentTurn)
     }
 }
+

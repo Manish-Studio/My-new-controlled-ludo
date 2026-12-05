@@ -260,7 +260,19 @@ public class LudoGameBridge {
         if (ch == null && message.getBoxId() != null) {
             ch = getChannelForBoxId(message.getBoxId());
         }
-        int channel = ch != null ? Math.max(1, Math.min(4, ch)) : 1;
+        if (ch == null || ch < 1 || ch > 4) {
+            Log.w(TAG, "Rejected NUMBER_SELECTION with invalid channel: " + ch);
+            LudoProtocolMessage errMsg = LudoProtocolMessage.createError(
+                    reqId,
+                    "INVALID_CHANNEL",
+                    "Channel must be between 1 and 4",
+                    message.getBoxId(),
+                    1
+            );
+            sendDirectOrBroadcast(clientId, errMsg);
+            return false;
+        }
+        int channel = ch;
 
         String boxId = message.getBoxId();
         if (boxId == null || boxId.trim().isEmpty()) {
@@ -269,7 +281,19 @@ public class LudoGameBridge {
         boxId = boxId.trim().toUpperCase();
 
         Integer rawVal = message.getValue();
-        int value = rawVal != null ? Math.max(1, Math.min(6, rawVal)) : 6;
+        if (rawVal == null || rawVal < 1 || rawVal > 6) {
+            Log.w(TAG, "Rejected NUMBER_SELECTION with invalid dice value: " + rawVal);
+            LudoProtocolMessage errMsg = LudoProtocolMessage.createError(
+                    reqId,
+                    "INVALID_VALUE",
+                    "Dice value must be an integer between 1 and 6",
+                    boxId,
+                    channel
+            );
+            sendDirectOrBroadcast(clientId, errMsg);
+            return false;
+        }
+        int value = rawVal;
 
         // Validation 1: Inactive box check (reject if game is running and box is not active)
         if (isGameRunning && !isBoxActive(boxId)) {
@@ -294,14 +318,19 @@ public class LudoGameBridge {
                 System.currentTimeMillis()
         );
 
-        // Validation 2: Duplicate requestId check
+        // Validation 2: Duplicate requestId and per-channel queue limit check
         boolean enqueued = pendingNumberStore.enqueue(command);
         if (!enqueued) {
-            Log.w(TAG, "Rejected duplicate command for reqId=" + reqId);
+            boolean queueFull = pendingNumberStore.isChannelFull(channel);
+            String errCode = queueFull ? "QUEUE_FULL" : "DUPLICATE_REQUEST";
+            String errDesc = queueFull
+                    ? "Pending queue limit reached for channel " + channel
+                    : "Duplicate requestId already active or completed: " + reqId;
+            Log.w(TAG, "Rejected command (" + errCode + ") for reqId=" + reqId);
             LudoProtocolMessage errMsg = LudoProtocolMessage.createError(
                     reqId,
-                    "DUPLICATE_REQUEST",
-                    "Duplicate requestId already active or completed: " + reqId,
+                    errCode,
+                    errDesc,
                     boxId,
                     channel
             );

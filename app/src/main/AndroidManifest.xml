@@ -38,11 +38,11 @@
         </activity>
         <activity
             android:name="com.vinaykpro.ludoking.HomeActivity"
-            android:exported="true"
+            android:exported="false"
             android:screenOrientation="portrait" />
         <activity
             android:name="com.vinaykpro.ludoking.MainActivity"
-            android:exported="true"
+            android:exported="false"
             android:screenOrientation="portrait" />
     </application>
 

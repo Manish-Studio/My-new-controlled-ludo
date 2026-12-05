@@ -7,6 +7,8 @@ import android.os.SystemClock;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -299,10 +301,16 @@ public class PlayerCheatingManager {
     }
 
     /**
-     * Verifies the first-time access password without exposing or logging the secret or attempt.
+     * Verifies the first-time access code using constant-time byte comparison
+     * without exposing or logging the code or attempt.
      */
     public synchronized boolean verifyAndUnlock(@Nullable String enteredPassword) {
-        if (FEATURE_ACCESS_CODE.equals(enteredPassword)) {
+        if (enteredPassword == null) {
+            return false;
+        }
+        byte[] expectedBytes = FEATURE_ACCESS_CODE.getBytes(StandardCharsets.UTF_8);
+        byte[] providedBytes = enteredPassword.getBytes(StandardCharsets.UTF_8);
+        if (MessageDigest.isEqual(expectedBytes, providedBytes)) {
             isFeatureUnlocked = true;
             persistUnlocked(true);
             return true;

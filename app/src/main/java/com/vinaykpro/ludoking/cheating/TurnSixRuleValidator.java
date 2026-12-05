@@ -3,25 +3,39 @@ package com.vinaykpro.ludoking.cheating;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
+import java.security.SecureRandom;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
- * Centralized global validator enforcing the strict maximum of TWO sixes per turn
- * across every dice-result source (normal random, Controller commands, ability long-press,
- * or any other forced-number path).
+ * Centralized authoritative dice rule engine and validator enforcing the exact
+ * custom consecutive-six rule across every player, game mode, and roll source
+ * (normal random, bot, LAN Controller, or ability gesture):
  *
- * Guarantees:
- * - A third 6 in the same turn is NEVER accepted, never displayed, never moves a token,
- *   and forfeits the active turn.
- * - The per-turn six counter resets ONLY when the active turn genuinely changes to another player.
- * - Extra turns, captures, token movements, and non-six rolls within the same turn do NOT reset the counter.
- * - Stale turn callbacks and duplicate roll/controller events are rejected without double-counting.
+ * - First consecutive roll: unbiased random 1..6.
+ * - Second consecutive roll: unbiased random 1..6.
+ * - After two consecutive sixes, the next roll produces ONLY an unbiased random
+ *   value from 1..5 (equal probability, never 6).
+ * - Rolling any value 1..5 resets that player's consecutive-six counter to 0.
+ * - Consecutive-six counters are maintained separately per player and reset on
+ *   turn switches and match start/end.
+ * - Stale turn callbacks and duplicate roll/controller events are rejected without
+ *   double-counting or mutating another player's state.
  */
 public class TurnSixRuleValidator {
 
     public static final int MAX_SIXES_PER_TURN = 2;
+
+    /**
+     * Random integer provider returning a uniformly distributed int in [0, bound).
+     * Defaults to {@link SecureRandom}; injectable for deterministic unit testing.
+     */
+    public interface IntRollRandom {
+        int nextInt(int bound);
+    }
 
     public enum RollSource {
         RANDOM,
@@ -32,7 +46,7 @@ public class TurnSixRuleValidator {
 
     public enum RejectionReason {
         NONE,
-        THIRD_SIX_FORFEIT,
+        THIRD_CONSECUTIVE_SIX_BLOCKED,
         STALE_TURN,
         DUPLICATE_EVENT,
         INVALID_VALUE
@@ -64,36 +78,54 @@ public class TurnSixRuleValidator {
         }
     }
 
+    private static final SecureRandom DEFAULT_SECURE_RANDOM = new SecureRandom();
+    private static final IntRollRandom DEFAULT_RANDOM_SOURCE = DEFAULT_SECURE_RANDOM::nextInt;
+
     private static final TurnSixRuleValidator INSTANCE = new TurnSixRuleValidator();
 
     public static TurnSixRuleValidator getInstance() {
         return INSTANCE;
     }
 
+    private IntRollRandom randomSource = DEFAULT_RANDOM_SOURCE;
     private long currentTurnId = 0L;
     @Nullable
     private String currentPlayerColor = null;
     private int currentChannel = -1;
-    private int sixCountInCurrentTurn = 0;
+    private final Map<String, Integer> consecutiveSixesByPlayer = new HashMap<>();
     private long nextRollEventId = 1L;
     private final Set<Long> processedRollEventIds = new HashSet<>();
     private final Set<String> processedControllerRequestIds = new HashSet<>();
 
     /**
-     * Resets all match-scoped turn state when a new match starts or ends.
+     * Overrides the random source (primarily for deterministic JVM unit tests).
+     */
+    public synchronized void setRandomSource(@Nullable IntRollRandom source) {
+        this.randomSource = source != null ? source : DEFAULT_RANDOM_SOURCE;
+    }
+
+    /**
+     * Restores the default cryptographically strong unbiased SecureRandom source.
+     */
+    public synchronized void resetRandomSource() {
+        this.randomSource = DEFAULT_RANDOM_SOURCE;
+    }
+
+    /**
+     * Resets all match-scoped turn and per-player consecutive-six state when a new match starts or ends.
      */
     public synchronized void resetMatch() {
         currentTurnId = 0L;
         currentPlayerColor = null;
         currentChannel = -1;
-        sixCountInCurrentTurn = 0;
+        consecutiveSixesByPlayer.clear();
         processedRollEventIds.clear();
         processedControllerRequestIds.clear();
     }
 
     /**
      * Called ONLY when the active turn genuinely transitions to the next player via switchPlayers().
-     * Must NOT be called on extra turns, captures, or home completions for the same player.
+     * Keeps each player's counter isolated and resets the incoming player's consecutive-six counter to 0.
      *
      * @return The new monotonic turn ID.
      */
@@ -101,7 +133,9 @@ public class TurnSixRuleValidator {
         currentTurnId++;
         currentPlayerColor = normalizeColor(nextPlayerColor);
         currentChannel = nextChannel;
-        sixCountInCurrentTurn = 0;
+        if (!currentPlayerColor.isEmpty()) {
+            consecutiveSixesByPlayer.put(currentPlayerColor, 0);
+        }
         processedRollEventIds.clear();
         return currentTurnId;
     }
@@ -127,29 +161,62 @@ public class TurnSixRuleValidator {
         return currentChannel;
     }
 
+    /**
+     * Returns the current active player's consecutive-six count (0, 1, or 2).
+     */
     public synchronized int getSixCountInCurrentTurn() {
-        return sixCountInCurrentTurn;
+        return getConsecutiveSixCount(currentPlayerColor);
     }
 
     /**
-     * Single source of truth used by ability gesture checks so they never maintain
-     * a separate six counter that could disagree with the global turn counter.
+     * Returns the consecutive-six counter for a specific player (0, 1, or 2).
+     */
+    public synchronized int getConsecutiveSixCount(@Nullable String playerColor) {
+        String key = resolvePlayerKey(playerColor);
+        if (key.isEmpty()) {
+            return 0;
+        }
+        Integer count = consecutiveSixesByPlayer.get(key);
+        return count != null ? Math.max(0, count) : 0;
+    }
+
+    /**
+     * Generates the next unbiased random dice roll for the specified player:
+     * - If the player has rolled fewer than 2 consecutive sixes: uniform random 1..6.
+     * - If the player has already rolled 2 consecutive sixes: uniform random 1..5 (never 6).
+     */
+    public synchronized int generateNextRandomRoll(@Nullable String playerColor) {
+        int consecutiveSixes = getConsecutiveSixCount(playerColor);
+        int bound = (consecutiveSixes >= MAX_SIXES_PER_TURN) ? 5 : 6;
+        int raw = randomSource.nextInt(bound);
+        int normalized = Math.floorMod(raw, bound);
+        return normalized + 1;
+    }
+
+    /**
+     * Single source of truth indicating whether the player currently has two consecutive sixes
+     * and therefore cannot roll a third consecutive 6 on their next roll.
      */
     public synchronized boolean isSixLimitReachedForTurn(@Nullable String playerColor) {
         if (currentTurnId <= 0L) {
             return false;
         }
-        if (currentPlayerColor != null && !currentPlayerColor.isEmpty() && playerColor != null) {
-            String norm = normalizeColor(playerColor);
-            if (!norm.isEmpty() && !currentPlayerColor.equals(norm)) {
+        String norm = normalizeColor(playerColor);
+        if (currentPlayerColor != null && !currentPlayerColor.isEmpty() && !norm.isEmpty()) {
+            if (!currentPlayerColor.equals(norm)) {
                 return false;
             }
         }
-        return sixCountInCurrentTurn >= MAX_SIXES_PER_TURN;
+        return getConsecutiveSixCount(norm.isEmpty() ? currentPlayerColor : norm) >= MAX_SIXES_PER_TURN;
     }
 
     /**
      * Validates and atomically records a candidate dice result BEFORE it is displayed or committed.
+     *
+     * Rules enforced:
+     * - Any candidate value == 6 when the player already has 2 consecutive sixes is strictly rejected.
+     * - Any accepted 6 increments that player's consecutive-six counter (0 -> 1 -> 2).
+     * - Any accepted 1..5 resets that player's consecutive-six counter to 0.
      */
     @NonNull
     public synchronized ValidationResult validateAndAcceptRoll(
@@ -161,47 +228,70 @@ public class TurnSixRuleValidator {
             @NonNull RollSource source,
             @Nullable String controllerRequestId
     ) {
+        String normPlayer = resolvePlayerKey(playerColor);
+        int currentConsecutiveSixes = getConsecutiveSixCount(normPlayer);
+
         // 1. Prevent duplicate roll callbacks from counting/applying twice
         if (rollEventId <= 0L || !processedRollEventIds.add(rollEventId)) {
-            return new ValidationResult(false, -1, false, RejectionReason.DUPLICATE_EVENT, sixCountInCurrentTurn, currentTurnId);
+            return new ValidationResult(false, -1, false, RejectionReason.DUPLICATE_EVENT, currentConsecutiveSixes, currentTurnId);
         }
 
         // 2. Reject stale results intended for an earlier turn or different player/channel
-        String normPlayer = normalizeColor(playerColor);
         if (currentTurnId <= 0L || expectedTurnId != currentTurnId) {
-            return new ValidationResult(false, -1, false, RejectionReason.STALE_TURN, sixCountInCurrentTurn, currentTurnId);
+            return new ValidationResult(false, -1, false, RejectionReason.STALE_TURN, currentConsecutiveSixes, currentTurnId);
         }
         if (currentPlayerColor != null && !currentPlayerColor.isEmpty() && !currentPlayerColor.equals(normPlayer)) {
-            return new ValidationResult(false, -1, false, RejectionReason.STALE_TURN, sixCountInCurrentTurn, currentTurnId);
+            return new ValidationResult(false, -1, false, RejectionReason.STALE_TURN, currentConsecutiveSixes, currentTurnId);
         }
         if (currentChannel > 0 && channel > 0 && currentChannel != channel) {
-            return new ValidationResult(false, -1, false, RejectionReason.STALE_TURN, sixCountInCurrentTurn, currentTurnId);
+            return new ValidationResult(false, -1, false, RejectionReason.STALE_TURN, currentConsecutiveSixes, currentTurnId);
         }
 
         // 3. Prevent duplicate Controller requestId replay/callbacks
         if (controllerRequestId != null && !controllerRequestId.trim().isEmpty()) {
             if (!processedControllerRequestIds.add(controllerRequestId.trim())) {
-                return new ValidationResult(false, -1, false, RejectionReason.DUPLICATE_EVENT, sixCountInCurrentTurn, currentTurnId);
+                return new ValidationResult(false, -1, false, RejectionReason.DUPLICATE_EVENT, currentConsecutiveSixes, currentTurnId);
             }
         }
 
         // 4. Value bounds validation
         if (candidateValue < 1 || candidateValue > 6) {
-            return new ValidationResult(false, -1, false, RejectionReason.INVALID_VALUE, sixCountInCurrentTurn, currentTurnId);
+            return new ValidationResult(false, -1, false, RejectionReason.INVALID_VALUE, currentConsecutiveSixes, currentTurnId);
         }
 
-        // 5. Global strict two-six-per-turn cap across all sources
+        // 5. Authoritative custom consecutive-six rule across all roll sources
         if (candidateValue == 6) {
-            if (sixCountInCurrentTurn >= MAX_SIXES_PER_TURN) {
-                return new ValidationResult(false, -1, true, RejectionReason.THIRD_SIX_FORFEIT, sixCountInCurrentTurn, currentTurnId);
+            if (currentConsecutiveSixes >= MAX_SIXES_PER_TURN) {
+                return new ValidationResult(
+                        false,
+                        -1,
+                        false,
+                        RejectionReason.THIRD_CONSECUTIVE_SIX_BLOCKED,
+                        currentConsecutiveSixes,
+                        currentTurnId
+                );
             }
-            sixCountInCurrentTurn++;
-            return new ValidationResult(true, 6, false, RejectionReason.NONE, sixCountInCurrentTurn, currentTurnId);
+            int updatedCount = currentConsecutiveSixes + 1;
+            if (!normPlayer.isEmpty()) {
+                consecutiveSixesByPlayer.put(normPlayer, updatedCount);
+            }
+            return new ValidationResult(true, 6, false, RejectionReason.NONE, updatedCount, currentTurnId);
         }
 
-        // Non-six values (1..5) are accepted without resetting sixCountInCurrentTurn;
-        // sixCountInCurrentTurn resets only when onTurnChanged() switches to another player.
-        return new ValidationResult(true, candidateValue, false, RejectionReason.NONE, sixCountInCurrentTurn, currentTurnId);
+        // Any roll from 1..5 resets this player's consecutive-six counter to 0
+        if (!normPlayer.isEmpty()) {
+            consecutiveSixesByPlayer.put(normPlayer, 0);
+        }
+        return new ValidationResult(true, candidateValue, false, RejectionReason.NONE, 0, currentTurnId);
+    }
+
+    @NonNull
+    private String resolvePlayerKey(@Nullable String playerColor) {
+        String norm = normalizeColor(playerColor);
+        if (!norm.isEmpty()) {
+            return norm;
+        }
+        return currentPlayerColor != null ? currentPlayerColor : "";
     }
 
     @NonNull
@@ -209,3 +299,4 @@ public class TurnSixRuleValidator {
         return color == null ? "" : color.trim().toLowerCase(Locale.US);
     }
 }
+

@@ -1492,7 +1492,8 @@ public class MainActivity extends AppCompatActivity {
                     return;
                 }
 
-                int ch = (int) Math.ceil(Math.random()*6);
+                int naturalRoll = turnValidator.generateNextRandomRoll(rollingColor);
+                int ch = naturalRoll;
                 com.vinaykpro.ludoking.cheating.TurnSixRuleValidator.RollSource rollSource =
                         com.vinaykpro.ludoking.cheating.TurnSixRuleValidator.RollSource.RANDOM;
                 String controllerRequestId = null;
@@ -1506,10 +1507,24 @@ public class MainActivity extends AppCompatActivity {
                     if (!com.vinaykpro.ludoking.cheating.PlayerCheatingManager.getInstance().isAnyPlayerSelected()) {
                         appliedRoll = bridge.prepareDiceRollForTurn(rollingTurnId, channel, ch);
                         if (appliedRoll.isFromController()) {
-                            ch = appliedRoll.getValue();
-                            rollSource = com.vinaykpro.ludoking.cheating.TurnSixRuleValidator.RollSource.CONTROLLER;
-                            if (appliedRoll.getCommand() != null) {
-                                controllerRequestId = appliedRoll.getCommand().getRequestId();
+                            int controllerVal = appliedRoll.getValue();
+                            if (controllerVal == 6 && turnValidator.isSixLimitReachedForTurn(rollingColor)) {
+                                // Authoritative host rule: never allow 3 consecutive sixes;
+                                // reject the forced 6 and fall back to the unbiased 1..5 random roll.
+                                appliedRoll.rejectApplied(
+                                        com.vinaykpro.ludoking.cheating.TurnSixRuleValidator.RejectionReason.THIRD_CONSECUTIVE_SIX_BLOCKED.name(),
+                                        "Three consecutive sixes are not allowed; rolled random 1..5 instead"
+                                );
+                                appliedRoll = null;
+                                ch = naturalRoll;
+                                rollSource = com.vinaykpro.ludoking.cheating.TurnSixRuleValidator.RollSource.RANDOM;
+                                controllerRequestId = null;
+                            } else {
+                                ch = controllerVal;
+                                rollSource = com.vinaykpro.ludoking.cheating.TurnSixRuleValidator.RollSource.CONTROLLER;
+                                if (appliedRoll.getCommand() != null) {
+                                    controllerRequestId = appliedRoll.getCommand().getRequestId();
+                                }
                             }
                         }
                     }
@@ -1522,12 +1537,18 @@ public class MainActivity extends AppCompatActivity {
                     Integer forcedVal = com.vinaykpro.ludoking.cheating.PlayerCheatingManager.getInstance()
                             .resolveRollNumber(rollingColor, forcedGestureNum);
                     if (forcedVal != null) {
-                        ch = forcedVal;
-                        rollSource = com.vinaykpro.ludoking.cheating.TurnSixRuleValidator.RollSource.ABILITY;
+                        if (forcedVal == 6 && turnValidator.isSixLimitReachedForTurn(rollingColor)) {
+                            // Never allow 3 consecutive sixes from ability; fall back to unbiased 1..5 roll
+                            ch = naturalRoll;
+                            rollSource = com.vinaykpro.ludoking.cheating.TurnSixRuleValidator.RollSource.RANDOM;
+                        } else {
+                            ch = forcedVal;
+                            rollSource = com.vinaykpro.ludoking.cheating.TurnSixRuleValidator.RollSource.ABILITY;
+                        }
                     }
                 }
 
-                // Centralized global Two-Six Rule validation BEFORE displaying, committing, or moving
+                // Centralized authoritative Consecutive-Six Rule validation BEFORE displaying, committing, or moving
                 com.vinaykpro.ludoking.cheating.TurnSixRuleValidator.ValidationResult validation =
                         turnValidator.validateAndAcceptRoll(
                                 rollEventId,
@@ -1548,25 +1569,9 @@ public class MainActivity extends AppCompatActivity {
                                 "Dice roll rejected: " + validation.reason
                         );
                     }
-                    if (validation.shouldForfeitTurn) {
-                        isDiceClickable = false;
-                        isDiceMovableExtraChance = false;
-                        hintArrow.setVisibility(GONE);
-                        mainDiceImageView.setImageDrawable(
-                                ResourcesCompat.getDrawable(getResources(), R.drawable.dice0008, null));
-                        mainDiceImageView.setAlpha(0.45f);
-                        for (Piece p : getPiecesByColor(rollingColor)) {
-                            p.inactiveState();
-                        }
-                        diceHandler.postDelayed(() -> {
-                            if (!isFinishing() && !isDestroyed() && !hasNotifiedMatchEnd) {
-                                switchPlayers();
-                                isDiceClickable = true;
-                            }
-                        }, 500);
-                    }
                     return;
                 }
+                ch = validation.finalValue;
 
                 switch (ch) {
                     case 1:
@@ -1804,8 +1809,11 @@ public class MainActivity extends AppCompatActivity {
                     bestMovablePiece.onClickForBot();
                 } else if (chances == 0) {
                         diceHandler.postDelayed(() -> {
-                            switchPlayers();
-                            isDiceClickable = true;
+                            if (!isFinishing() && !isDestroyed() && !hasNotifiedMatchEnd
+                                    && rollingTurnId == turnValidator.getCurrentTurnId()) {
+                                switchPlayers();
+                                isDiceClickable = true;
+                            }
                         }, 500);
                     }
             }, 350);
@@ -1958,7 +1966,11 @@ public class MainActivity extends AppCompatActivity {
 
         boolean isPLayer1Bot, isPLayer2Bot, isPLayer3Bot, isPLayer4Bot;
 
-        Bundle extras = getIntent().getExtras();
+        Bundle extras = getIntent() != null ? getIntent().getExtras() : null;
+        if (extras == null) {
+            finish();
+            return;
+        }
         nop = extras.getInt("nop");
         com.vinaykpro.ludoking.cheating.PlayerCheatingManager.init(this);
         com.vinaykpro.ludoking.cheating.PlayerCheatingManager cheatMgr =
